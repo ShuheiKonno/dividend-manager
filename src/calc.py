@@ -411,7 +411,7 @@ def _pick_div_ps(
     return result
 
 
-# 権利落ち月から支払月までのラグ（月数）。JPY 建て（日本株・国内 ETF）は権利確定
+# 権利落ち月から支払月までのラグ（月数）。JPY 建ての株式は権利確定
 # から支払まで概ね3ヶ月（3月末権利→6月下旬、9月末権利→12月）。USD 建ては yfinance
 # の ex-date と実支払日がほぼ同月に収まるため 0。
 #
@@ -419,12 +419,74 @@ def _pick_div_ps(
 # None を返し、ETF は quoteSummary が 404 を返すため、yfinance から支払日そのものを
 # 取ることはできない（実測で確認済み）。
 _PAYMENT_LAG_MONTHS = {"JPY": 3, "USD": 0}
+# 国内 ETF は決算日の約40日後に分配金を払う（1/7 決算 → 2月中旬）ので翌月。株式と
+# 同じ +3ヶ月にすると、年4回分配（1・4・7・10月）は支払月が確定月と同じ並びになり、
+# 1回分ずれた金額が尤もらしく並ぶ。
+_JP_ETF_PAYMENT_LAG_MONTHS = 1
 
 
-def shift_ex_month_to_payment(month: int, currency: str) -> int:
+def is_jp_etf(currency: str, market: MarketData | None) -> bool:
+    """円建ての ETF か。asset_type は ETF も "stock" なので、取得した種別で見分ける。"""
+    return (
+        currency == "JPY" and market is not None and market.instrument_type == "ETF"
+    )
+
+
+def payment_lag_months(currency: str, market: MarketData | None = None) -> int:
+    """確定月（権利落ち月）から支払月までのラグ（月数）。"""
+    if is_jp_etf(currency, market):
+        return _JP_ETF_PAYMENT_LAG_MONTHS
+    return _PAYMENT_LAG_MONTHS.get(currency, 0)
+
+
+def shift_ex_month_to_payment(
+    month: int, currency: str, market: MarketData | None = None
+) -> int:
     """権利落ち月から支払月を推定する（1〜12。12月を越えたら翌年へ回り込む）。"""
-    lag = _PAYMENT_LAG_MONTHS.get(currency, 0)
+    lag = payment_lag_months(currency, market)
     return (month - 1 + lag) % 12 + 1
+
+
+# 月別配当の表示基準（設定 "monthly_basis" の許容値）。payment = 配当支払月（既定）、
+# record = 配当確定月。
+MONTHLY_BASES = ("payment", "record")
+DEFAULT_MONTHLY_BASIS = "payment"
+
+
+def _even_month_ratios(months: Iterable[int], shift: int = 0) -> dict[int, float]:
+    """手動指定の月を shift ヶ月ずらして等分する（年をまたいだら回り込む）。"""
+    shifted = sorted((month - 1 + shift) % 12 + 1 for month in months)
+    return {month: 1.0 / len(shifted) for month in shifted}
+
+
+def _manual_lag(holding: Holding, market: MarketData | None) -> int:
+    """手動指定の月からもう一方の月を導くときのラグ（確定月 → 支払月の月数）。
+
+    投信は 0。取崩には権利確定が無く、3ヶ月ずらすと意味の無い月になる。
+    """
+    if holding.asset_type == "fund":
+        return 0
+    return payment_lag_months(holding.currency, market)
+
+
+def resolve_record_month_ratios(
+    holding: Holding, market: MarketData | None
+) -> dict[int, float] | None:
+    """配当確定月ごとの配分比率（合計 1.0）を返す。決まらなければ None。
+
+    優先順位は「確定月の手動指定 → 権利落ち月の実績 → 支払月の手動指定から逆算」。
+    実績の権利落ち月は権利確定月とほぼ同じ月なのでそのまま使う（推定）。支払月から
+    の逆算が最後なのは、観測値がある銘柄で推定を優先しないため。逆算を省くと、
+    実績の無い銘柄だけ確定月表示で月不明へ落ち、基準の切替で棒の合計が変わる。
+    """
+    if holding.dividend_record_months:
+        return _even_month_ratios(holding.dividend_record_months)
+    ex_ratios = market.div_ex_month_ratios if market else None
+    if ex_ratios:
+        return dict(sorted(ex_ratios.items()))
+    if holding.dividend_months:
+        return _even_month_ratios(holding.dividend_months, -_manual_lag(holding, market))
+    return None
 
 
 def resolve_payment_month_ratios(
@@ -432,7 +494,8 @@ def resolve_payment_month_ratios(
 ) -> dict[int, float] | None:
     """支払月ごとの配分比率（合計 1.0）を返す。決まらなければ None。
 
-    優先順位は _pick_div_ps と同じく「銘柄の明示指定 → market_data → 無し」。
+    優先順位は「支払月の手動指定 → 確定月の手動指定＋ラグ → market_data → 無し」。
+    確定月を手で直した銘柄は、自動の支払月もその確定月から推定し直す。
 
     holding.dividend_months は**支払月そのもの**（ユーザーが「6月に入金される」と
     入力した値）なので月をずらさない。ずらすと手動入力が3ヶ月後ろへ動き、エラーも
@@ -442,15 +505,18 @@ def resolve_payment_month_ratios(
     同じ月へ落ちた比率は合算し、合計 1.0 へ正規化し直す。
     """
     if holding.dividend_months:
-        share = 1.0 / len(holding.dividend_months)
-        return {month: share for month in holding.dividend_months}
+        return _even_month_ratios(holding.dividend_months)
+    if holding.dividend_record_months:
+        return _even_month_ratios(
+            holding.dividend_record_months, _manual_lag(holding, market)
+        )
 
     ex_ratios = market.div_ex_month_ratios if market else None
     if not ex_ratios:
         return None
     shifted: dict[int, float] = {}
     for month, ratio in ex_ratios.items():
-        pay_month = shift_ex_month_to_payment(month, holding.currency)
+        pay_month = shift_ex_month_to_payment(month, holding.currency, market)
         shifted[pay_month] = shifted.get(pay_month, 0.0) + ratio
     total = sum(shifted.values())
     if total <= 0:
@@ -605,6 +671,11 @@ def compute_rows(
                 # 解決を calc の外へ二重実装することになる）。
                 "dividend_month_ratios": resolve_payment_month_ratios(holding, market),
                 "dividend_months_manual": bool(holding.dividend_months),
+                # 上の2つは支払月、こちらは確定月（monthly_breakdown の basis で選ぶ）。
+                "dividend_record_month_ratios": resolve_record_month_ratios(
+                    holding, market
+                ),
+                "dividend_record_months_manual": bool(holding.dividend_record_months),
                 "benefit_months": resolve_benefit_months(holding),
                 # 優待内容（自由記述）。金額だけでは何の優待か分からないので
                 # 表示側が金額の隣に出せるよう row へ載せる。
@@ -666,8 +737,8 @@ class MonthlyItem:
     dividend_jpy: float  # 年額 × その月の比率
     benefit_jpy: float  # 年額 ÷ 受取月の数（優待に比率の材料は無いので等分）
     total_jpy: float
-    # 配当側のみを指す。権利落ち月からの推定なら True、銘柄で支払月を明示して
-    # いれば False。優待は常に手動なので判定に含めない。
+    # 配当側のみを指す。推定した月なら True、表示基準の月（支払月 / 確定月）を
+    # 銘柄で明示していれば False。優待は常に手動なので判定に含めない。
     estimated: bool
     # 優待内容（自由記述）。**その月に優待が入る行だけ**に載せる。配当だけの月へ
     # 書くと「優待 ¥0」の隣に商品券の説明が並び、その月に受け取れるように読める。
@@ -697,7 +768,7 @@ class MonthlyBreakdown:
     buckets: list[MonthBucket]  # 常に12件・1〜12月の昇順（空月も 0 で存在する）
     known_dividend_jpy: float
     known_benefit_jpy: float
-    unknown_dividend_jpy: float  # 額はあるが支払月が決まらなかった配当
+    unknown_dividend_jpy: float  # 額はあるが（表示基準の）月が決まらなかった配当
     unknown_benefit_jpy: float  # 額はあるが受取月が未設定の優待
     unknown_symbols: list[str]  # 上記に該当した銘柄（重複なし・入力順）
     na_symbols: list[str]  # 配当額そのものが N/A の銘柄
@@ -712,8 +783,13 @@ class MonthlyBreakdown:
         return self.known_total_jpy / 12.0
 
 
-def monthly_breakdown(rows: Iterable[dict]) -> MonthlyBreakdown:
-    """compute_rows の row 列から、支払月ごとの配当・優待内訳を組む。
+def monthly_breakdown(
+    rows: Iterable[dict], basis: str = DEFAULT_MONTHLY_BASIS
+) -> MonthlyBreakdown:
+    """compute_rows の row 列から、月ごとの配当・優待内訳を組む。
+
+    basis（MONTHLY_BASES）は配当をどの月へ積むか: "payment"=支払月 / "record"=確定月。
+    優待は受取月しか持たないので、どちらの基準でも受取月へ積む。
 
     月が決まらない額を黙って捨てると Σ(月別) と Summary の合計が食い違い、その差が
     画面のどこにも現れない。按分できなかった額は unknown_* へ積んで表示側が注記
@@ -723,6 +799,13 @@ def monthly_breakdown(rows: Iterable[dict]) -> MonthlyBreakdown:
     annual_dividend_jpy が None（配当額そのものが不明）の行は 0 として積まず
     na_symbols へ回す。0 に潰すと「配当ゼロ」と「未取得」が区別できなくなる。
     """
+    if basis not in MONTHLY_BASES:
+        raise ValueError(f"未知の表示基準: {basis!r}")
+    if basis == "record":
+        ratios_key = "dividend_record_month_ratios"
+        manual_key = "dividend_record_months_manual"
+    else:
+        ratios_key, manual_key = "dividend_month_ratios", "dividend_months_manual"
     buckets = [
         MonthBucket(month=m, dividend_jpy=0.0, benefit_jpy=0.0, items=[])
         for m in range(1, 13)
@@ -749,7 +832,7 @@ def monthly_breakdown(rows: Iterable[dict]) -> MonthlyBreakdown:
         symbol = str(row.get("symbol") or "")
         name = str(row.get("name") or "")
         account = str(row.get("account") or "")
-        estimated = not row.get("dividend_months_manual")
+        estimated = not row.get(manual_key)
         benefit_detail = str(row.get("benefit_detail") or "")
         cls = asset_class(row.get("asset_type"), row.get("currency"))
 
@@ -765,7 +848,7 @@ def monthly_breakdown(rows: Iterable[dict]) -> MonthlyBreakdown:
         elif dividend_jpy is None:
             na_symbols.append(symbol)
         else:
-            ratios = row.get("dividend_month_ratios")
+            ratios = row.get(ratios_key)
             if ratios:
                 known_dividend += dividend_jpy
                 for month, ratio in ratios.items():

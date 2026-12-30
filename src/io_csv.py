@@ -18,8 +18,9 @@ from .models import (
     FXRate,
     HistoryRecord,
 )
-from .calc import (  # 設定 "fund_share_unit" / "asset_scope" の許容値
+from .calc import (  # 設定 "fund_share_unit" / "monthly_basis" / "asset_scope" の許容値
     FUND_SHARE_UNITS as _FUND_SHARE_UNITS,
+    MONTHLY_BASES as _MONTHLY_BASES,
     normalize_asset_scope as _normalize_asset_scope,
 )
 from .theme import THEMES as _THEMES  # 設定 "theme" の許容値（Qt 非依存）
@@ -394,6 +395,8 @@ _SETTINGS_VALIDATORS: dict[str, set | Callable[[object], bool]] = {
     # 収入グラフ（配当推移・月別配当）に優待を含めるか。取崩の有無は
     # withdrawal_mode が唯一の入口なので専用キーを持たない。
     "income_benefit": _VALID_INCLUDE,
+    # 月別配当タブを配当支払月・配当確定月のどちらで組むか。
+    "monthly_basis": set(_MONTHLY_BASES),
     # 表示対象の資産クラス（calc.ASSET_CLASSES の空でない部分集合を、その順序の
     # リストで保存する）。表・KPI・グラフ・Markdown に効き、履歴の記録と
     # CSV エクスポートには効かない。旧キー yield_scope は廃止（読んでも捨てる）。

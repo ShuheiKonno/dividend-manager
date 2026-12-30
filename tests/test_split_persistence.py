@@ -60,7 +60,7 @@ def test_legacy_holdings_csv_without_column_loads_and_gains_it_on_save(monkeypat
 
     io_csv.save_holdings(loaded)
     header = io_csv.HOLDINGS_PATH.read_text(encoding="utf-8").splitlines()[0]
-    assert header.split(",")[-1] == "split_applied_through"
+    assert "split_applied_through" in header.split(",")
 
 
 def test_market_data_csv_roundtrips_recent_splits(monkeypatch, tmp_path):

@@ -18,6 +18,7 @@ from dataclasses import replace
 from datetime import date
 from typing import Callable, Optional
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -37,7 +38,9 @@ from .calc import (
     DEFAULT_FUND_SHARE_UNIT,
     format_shares,
     from_display_shares,
+    is_jp_etf,
     resolve_payment_month_ratios,
+    resolve_record_month_ratios,
 )
 from .models import Holding, MarketData
 
@@ -196,7 +199,7 @@ def _build_section(title: str, rows: list[tuple[str, QWidget]]) -> QGroupBox:
 
 
 class MonthCheckboxGroup(QWidget):
-    """1〜12月のチェックボックス群（3行×4列）。
+    """1〜12月のチェックボックス群（2行×6列）。
 
     auto_months に自動判定された月を渡すと先頭へ「自動判定を使う」チェックが付き、
     ON の間は12個を自動判定値でチェックしたまま無効化して見せる（読み取り専用の
@@ -209,9 +212,15 @@ class MonthCheckboxGroup(QWidget):
 
     auto_months が空（＝自動判定できない）ときはトグルを出さない。ON なのに12個
     すべて未チェックのグレーアウト、という無言で無意味な状態を作らないため。
+
+    確定月と支払月は互いから推定されるので、開いている間にも自動判定値が変わる
+    （出る・消えるを含む）。set_auto_months で差し替え、手で変えたら changed を出す。
+    auto_months=None は「自動判定の無い欄」（優待）で、トグル自体を作らない。
     """
 
-    _AUTO_LABEL = "自動判定を使う（配当実績から推定）"
+    changed = Signal()
+
+    _AUTO_LABEL = "自動判定を使う（推定）"
 
     def __init__(
         self,
@@ -221,18 +230,21 @@ class MonthCheckboxGroup(QWidget):
     ) -> None:
         super().__init__(parent)
         self._auto_months = sorted(auto_months or [])
+        self._updating = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(2)
 
         self._auto: QCheckBox | None = None
-        if self._auto_months:
+        if auto_months is not None:
             self._auto = QCheckBox(self._AUTO_LABEL)
             # 月が未設定なら自動に従う（＝既定運用）。
-            self._auto.setChecked(not months)
+            self._auto.setChecked(bool(self._auto_months) and not months)
             self._auto.toggled.connect(self._on_auto_toggled)
             outer.addWidget(self._auto)
+            # 親へ載せた後で隠す（載せる前に表示すると独立した窓が開く）。
+            self._auto.setVisible(bool(self._auto_months))
 
         grid_host = QWidget()
         grid = QGridLayout(grid_host)
@@ -242,7 +254,8 @@ class MonthCheckboxGroup(QWidget):
         self._boxes: list[QCheckBox] = []
         for i in range(12):
             box = QCheckBox(f"{i + 1}月")
-            grid.addWidget(box, i // 4, i % 4)
+            box.toggled.connect(lambda _checked: self._emit_changed())
+            grid.addWidget(box, i // 6, i % 6)
             self._boxes.append(box)
         outer.addWidget(grid_host)
 
@@ -250,17 +263,47 @@ class MonthCheckboxGroup(QWidget):
         if self._auto is not None:
             self._on_auto_toggled(self._auto.isChecked())
 
+    def _emit_changed(self) -> None:
+        if not self._updating:
+            self.changed.emit()
+
     def _on_auto_toggled(self, checked: bool) -> None:
         if checked:
             # 自動判定値をプレビュー表示する（保存はしない）。
             self._apply(self._auto_months)
         for box in self._boxes:
             box.setEnabled(not checked)
+        self._emit_changed()
 
     def _apply(self, months: list[int]) -> None:
+        # 12個を順に書き換える途中の状態で changed を出さない。
         selected = set(months)
-        for i, box in enumerate(self._boxes):
-            box.setChecked(i + 1 in selected)
+        previous, self._updating = self._updating, True
+        try:
+            for i, box in enumerate(self._boxes):
+                box.setChecked(i + 1 in selected)
+        finally:
+            self._updating = previous
+
+    def set_auto_months(self, auto_months: list[int]) -> None:
+        """自動判定値を差し替える。手動で選んだ月には触らない（changed も出さない）。"""
+        if self._auto is None or sorted(auto_months) == self._auto_months:
+            return
+        was_available = bool(self._auto_months)
+        was_auto = self.is_auto()
+        self._auto_months = sorted(auto_months)
+        available = bool(self._auto_months)
+        self._updating = True
+        try:
+            if was_auto:
+                self._apply(self._auto_months)  # 判定できなくなったら空に戻る
+                self._auto.setChecked(available)
+            elif available and not was_available and not self.months():
+                # 空欄のまま判定できるようになった＝保存値は元々「自動に従う」。
+                self._auto.setChecked(True)
+        finally:
+            self._updating = False
+        self._auto.setVisible(available)
 
     def is_auto(self) -> bool:
         return self._auto is not None and self._auto.isChecked()
@@ -278,8 +321,10 @@ class MonthCheckboxGroup(QWidget):
 
     def set_months(self, months: list[int]) -> None:
         if self._auto is not None:
-            self._auto.setChecked(not months)
-        self._apply(sorted(months or []))
+            self._auto.setChecked(bool(self._auto_months) and not months)
+        if not self.is_auto():
+            self._apply(sorted(months or []))
+        self._emit_changed()
 
 
 def auto_dividend_months(
@@ -292,6 +337,33 @@ def auto_dividend_months(
     """
     probe = replace(holding, dividend_months=[])
     return sorted(resolve_payment_month_ratios(probe, market) or {})
+
+
+def auto_dividend_record_months(
+    holding: Holding, market: MarketData | None
+) -> list[int]:
+    """確定月の手動設定を無視して、自動判定される確定月を求める。"""
+    probe = replace(holding, dividend_record_months=[])
+    return sorted(resolve_record_month_ratios(probe, market) or {})
+
+
+def dividend_months_note(holding: Holding, market: MarketData | None) -> str:
+    """確定月・支払月の自動判定がどう決まるかの注記。"""
+    if holding.asset_type == "fund":
+        lag = "投信は手動指定の月と同月"
+    elif is_jp_etf(holding.currency, market):
+        lag = "国内 ETF は +1ヶ月"
+    else:
+        lag = "JPY 建ては +3ヶ月 / USD 建ては同月"
+    if market is not None and market.div_ex_month_ratios:
+        return (
+            "自動の配当確定月は権利落ち月の実績から、配当支払月は配当確定月からの"
+            f"推定です（{lag}）。"
+        )
+    return (
+        "配当実績が無いため自動判定できません。どちらか一方を手動で指定すると、"
+        f"もう一方を推定します（{lag}）。"
+    )
 
 
 class _HoldingDialogBase(QDialog):
@@ -344,7 +416,7 @@ class _HoldingDialogBase(QDialog):
         Qt は最初に開くとき高さを画面の 2/3 までに抑え、さらに折り返し（setWordWrap）
         ラベルを含むレイアウトでは minimumSizeHint が実際の必要量より低く出る。
         不足分は縮められる部品（支払月のチェックボックス群）へ押し付けられ、
-        3 行が重なって読めなくなる。エラーラベルの表示で必要な高さが増えるので、
+        行が重なって読めなくなる。エラーラベルの表示で必要な高さが増えるので、
         開いたときだけでなく表示の切替のたびに取り直す（縮めない＝入力中に揺れない）。
         レイアウトが出来上がる前（基底クラスの初期化中）は何もしない。
         """
@@ -399,18 +471,21 @@ class EditHoldingDialog(_HoldingDialogBase):
         self._div_date = QLineEdit(holding.div_forecast_as_of_override or "")
         self._div_date.setPlaceholderText("YYYY-MM-DD")
 
-        # 支払月・受取月（月別配当タブの按分に使う）。金額と同じセクションへ置く
+        # 確定月・支払月・受取月（月別配当タブの按分に使う）。金額と同じセクションへ置く
         # ため、ウィジェットの生成順とレイアウトの並びは一致しない。
-        auto_months = auto_dividend_months(holding, market)
-        self._div_months = MonthCheckboxGroup(holding.dividend_months, auto_months)
+        self._market = market
+        self._div_record_months = MonthCheckboxGroup(
+            holding.dividend_record_months, auto_dividend_record_months(holding, market)
+        )
+        self._div_months = MonthCheckboxGroup(
+            holding.dividend_months, auto_dividend_months(holding, market)
+        )
+        # 片方を手で変えると、もう片方の自動判定値も変わる。
+        self._div_record_months.changed.connect(self._sync_auto_months)
+        self._div_months.changed.connect(self._sync_auto_months)
         # 優待には自動判定の材料が無いため常に手動（auto_months を渡さない）。
         self._benefit_months = MonthCheckboxGroup(holding.benefit_months)
-        self._months_note = QLabel(
-            "配当の支払月は権利落ち月からの推定です"
-            "（JPY 建ては +3ヶ月 / USD 建ては同月）。"
-            if auto_months
-            else "配当実績が無いため支払月を自動判定できません。手動で指定できます。"
-        )
+        self._months_note = QLabel(dividend_months_note(holding, market))
         self._months_note.setObjectName("dialogNote")
         self._months_note.setWordWrap(True)
 
@@ -483,7 +558,8 @@ class EditHoldingDialog(_HoldingDialogBase):
         dividend_section = _build_section("配当", [
             ("配当(税引前) 上書き", self._div_gross),
             ("配当予想更新日", self._div_date),
-            ("支払月", self._div_months),
+            ("配当確定月", self._div_record_months),
+            ("配当支払月", self._div_months),
         ])
         dividend_form = dividend_section.layout()
         dividend_form.addRow(self._months_note)
@@ -498,6 +574,20 @@ class EditHoldingDialog(_HoldingDialogBase):
         ]))
         layout.addWidget(self._error_label)
         layout.addWidget(buttons)
+        self._fit_height()
+
+    def _sync_auto_months(self) -> None:
+        """確定月・支払月の自動判定値を、いまの入力から計算し直す。"""
+        draft = replace(
+            self.holding,
+            dividend_record_months=self._div_record_months.months(),
+            dividend_months=self._div_months.months(),
+        )
+        self._div_record_months.set_auto_months(
+            auto_dividend_record_months(draft, self._market)
+        )
+        self._div_months.set_auto_months(auto_dividend_months(draft, self._market))
+        # 「自動判定を使う」が出ると必要な高さが増える。
         self._fit_height()
 
     def _on_save(self) -> None:
@@ -547,6 +637,7 @@ class EditHoldingDialog(_HoldingDialogBase):
         self.holding.active = bool(active)
         # months() は毎回新しいリストを返す。replace() の浅いコピーで元インスタンスと
         # 共有されたリストを in-place で書き換えないこと。
+        self.holding.dividend_record_months = self._div_record_months.months()
         self.holding.dividend_months = self._div_months.months()
         self.holding.benefit_months = self._benefit_months.months()
         self.result_holding = self.holding
@@ -650,7 +741,7 @@ class NewHoldingDialog(_HoldingDialogBase):
         layout.addWidget(basic_section)
         # 編集ダイアログは取崩を配当セクションに含めるが、新規は配当欄そのものを
         # 持たないため（入れる枠が無い）取崩は独立セクションのまま残す。
-        # 支払月・受取月は新規では扱わない（登録後に編集ダイアログで指定する）。
+        # 確定月・支払月・受取月は新規では扱わない（登録後に編集ダイアログで指定する）。
         layout.addWidget(_build_section("優待", [
             ("優待換算額(円/年)", self._benefit),
             ("優待内容", self._benefit_detail),

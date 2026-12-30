@@ -90,6 +90,7 @@ from .md_export import build_holdings_markdown
 from .models import FXRate, Holding, HistoryRecord
 from .calc import (
     DEFAULT_FUND_SHARE_UNIT,
+    DEFAULT_MONTHLY_BASIS,
     FUND_SHARE_UNITS,
     FUND_SHARE_UNIT_COLUMN_LABELS,
     FUND_SHARE_UNIT_LABELS,
@@ -243,6 +244,10 @@ def monthly_series(
     if with_benefit:
         series.append(("優待", "benefit_jpy", QColor(theme.SERIES_BENEFIT)))
     return series
+
+
+# 月別配当タブの表示基準（キーは calc.MONTHLY_BASES）。
+MONTHLY_BASIS_LABELS = {"payment": "配当支払月", "record": "配当確定月"}
 
 
 # 月別内訳リストの列。編集導線を持たない読み取り専用テーブル。
@@ -590,6 +595,8 @@ class DividendWindow(QMainWindow):
         self.fund_share_unit: str = _saved.get(
             "fund_share_unit", DEFAULT_FUND_SHARE_UNIT
         )
+        # 月別配当タブを配当支払月・配当確定月のどちらで組むか（棒・平均・内訳に効く）。
+        self.monthly_basis: str = _saved.get("monthly_basis", DEFAULT_MONTHLY_BASIS)
         # 月別配当タブ: 選択月は当月から始める（前回終了時の月を復元しても翌月には
         # 陳腐化するため保存しない）。
         self.monthly_month: int = now_jst().date().month
@@ -650,7 +657,7 @@ class DividendWindow(QMainWindow):
         位置を捨ててサイズのみ適用する（画面外に出て操作不能になるのを防ぐ）。
         """
         # ツールバー・KPI・表が読める下限。これ未満に縮めると各所が潰れる。
-        self.setMinimumSize(900, 600)
+        self.setMinimumSize(900, 632)
         if not geometry:
             self.resize(1180, 760)
             return
@@ -762,7 +769,7 @@ class DividendWindow(QMainWindow):
         # 株価 / 配当テーブルタブ
         self._price_view, self._price_model, self._price_proxy = self._make_table(PRICE_COLUMNS)
         self._income_view, self._income_model, self._income_proxy = self._make_table(INCOME_COLUMNS)
-        # 月別配当タブ（上=支払月ごとの積み上げ棒 / 下=選択月の銘柄別内訳）。
+        # 月別配当タブ（上=支払月か確定月ごとの積み上げ棒 / 下=選択月の銘柄別内訳）。
         # 生成はテーブル生成の後（内訳ビルダが表と同じ書式ヘルパーを使う）だが、
         # 並びはグラフ系3枚 → 明細2枚になるよう表より手前へ挿す。
         monthly_tab = self._make_monthly_tab()
@@ -1419,6 +1426,20 @@ class DividendWindow(QMainWindow):
         outer.setContentsMargins(0, 4, 0, 0)
         outer.setSpacing(4)
 
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("表示基準:"))
+        self._monthly_basis_combo = self._make_combo(
+            list(MONTHLY_BASIS_LABELS.items()), self.monthly_basis,
+            self._on_monthly_basis,
+        )
+        self._monthly_basis_combo.setToolTip(
+            "配当をどの月に載せるか。配当支払月＝入金される月 / "
+            "配当確定月＝権利が確定する月。優待は常に受取月です"
+        )
+        bar.addWidget(self._monthly_basis_combo)
+        bar.addStretch()
+        outer.addLayout(bar)
+
         top = QWidget()
         top_v = QVBoxLayout(top)
         top_v.setContentsMargins(0, 0, 0, 0)
@@ -1474,6 +1495,17 @@ class DividendWindow(QMainWindow):
         header.setStretchLastSection(False)
         view.verticalHeader().setVisible(False)
         return view, model, proxy
+
+    def _on_monthly_basis(self, key: str) -> None:
+        """表示基準（支払月 / 確定月）を切り替えて保存し、月別タブを描き直す。
+
+        列構成は変わらないので、列幅・並び替え・選択月はそのまま残す。
+        """
+        if key == self.monthly_basis:
+            return
+        self.monthly_basis = key
+        self._save_or_notify(lambda: save_settings(monthly_basis=key))
+        self._refresh_view()
 
     def _on_monthly_month(self, month: int) -> None:
         """棒グラフのクリックで内訳の対象月を切り替える（グラフ側は選択済み）。"""
@@ -1857,7 +1889,7 @@ class DividendWindow(QMainWindow):
             empty_message=comp_empty,
         )
         # 月別配当（構成グラフと同じく有効銘柄のみ）
-        self._monthly = monthly_breakdown(chart_rows)
+        self._monthly = monthly_breakdown(chart_rows, self.monthly_basis)
         self._refresh_monthly(div_label, div_empty)
         # 推移グラフ（履歴スナップショット）
         self._refresh_trend()
@@ -2491,10 +2523,19 @@ class DividendWindow(QMainWindow):
         """
         with_benefit = self.income_benefit == "with"
         avg_label = f"{div_label}＋優待" if with_benefit else div_label
+        by_record = self.monthly_basis == "record"
+        basis_note = (
+            "※配当確定月は権利落ち月の実績などからの推定です（手動指定した銘柄を除く）。"
+            if by_record
+            else "※配当支払月は配当確定月からの推定です"
+            "（JPY 建ては +3ヶ月・国内 ETF は +1ヶ月 / USD 建ては同月。手動指定を除く）。"
+        )
         parts = [
-            "※支払月は権利落ち月からの推定です（JPY 建ては +3ヶ月 / USD 建ては同月）。"
+            f"{basis_note}"
             f"月平均は按分できた{avg_label}を12で割った額です。"
         ]
+        if by_record and with_benefit:
+            parts.append("優待は受取月に載せています")
         unknown = self._monthly.unknown_dividend_jpy
         if with_benefit:
             unknown += self._monthly.unknown_benefit_jpy
@@ -2511,8 +2552,8 @@ class DividendWindow(QMainWindow):
             parts.append(f"{div_label}が N/A {len(self._monthly.na_symbols)}銘柄")
         if self.withdrawal_mode is not None:
             parts.append(
-                "取崩額は支払月が定まらないため月不明に入ります"
-                "（銘柄編集で支払月を指定すると按分されます）"
+                "取崩額は月が定まらないため月不明に入ります"
+                "（銘柄編集で配当支払月を指定すると按分されます）"
             )
         return " / ".join(parts)
 
@@ -2534,7 +2575,8 @@ class DividendWindow(QMainWindow):
         self._monthly_view.setColumnHidden(MONTHLY_COL_TOTAL, not with_benefit)
         label = "配当" if self._monthly_label == "年間配当" else "収入"
         self._monthly_head.setText(
-            f"{self.monthly_month}月の{label}内訳: ¥{fmt_number(total, 0)}"
+            f"{self.monthly_month}月の{label}内訳"
+            f"（{MONTHLY_BASIS_LABELS[self.monthly_basis]}）: ¥{fmt_number(total, 0)}"
             f"（{len(items)}銘柄）"
         )
 
