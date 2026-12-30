@@ -41,6 +41,7 @@ HOLDINGS_FIELDS = [
     "benefit_months",
     "benefit_detail",
     "split_applied_through",
+    "dividend_record_months",
 ]
 
 MARKET_DATA_FIELDS = [
@@ -56,6 +57,7 @@ MARKET_DATA_FIELDS = [
     "div_ex_month_ratios",
     "recent_splits",
     "price_fetched_at",
+    "instrument_type",
 ]
 
 FX_FIELDS = [
@@ -176,6 +178,9 @@ class Holding:
     # 自動で書き換えず、補正ボタン・「反映済みにする」・新規登録でだけ書く
     # （証券会社の反映時期とアプリの更新時期はずれるため、自動適用は二重適用になる）。
     split_applied_through: str = ""
+    # 配当の確定月（権利確定月・1〜12・手動指定）。空なら自動判定に従う。
+    # dividend_months は支払月のままで、こちらと混ぜない（calc が両者を導き合う）。
+    dividend_record_months: list[int] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, row: dict[str, Any]) -> "Holding":
@@ -209,6 +214,8 @@ class Holding:
             # 列を後から足したので旧 CSV には無い（→ ""）。解析不能な値も "" へ落とす。
             split_applied_through=normalize_iso_date(row.get("split_applied_through"))
             or "",
+            # 列を後から足したので旧 CSV には無い（→ []）。
+            dividend_record_months=parse_months(row.get("dividend_record_months")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -233,6 +240,7 @@ class Holding:
             "benefit_months": format_months(self.benefit_months),
             "benefit_detail": self.benefit_detail,
             "split_applied_through": self.split_applied_through,
+            "dividend_record_months": format_months(self.dividend_record_months),
         }
 
 
@@ -257,6 +265,9 @@ class MarketData:
     recent_splits: list[tuple[str, float]] = field(default_factory=list)
     # 株価の取得成功日時。配当等の部分失敗や、休日の終値日付とは独立して鮮度を判定する。
     price_fetched_at: str | None = None
+    # Yahoo! Finance の種別（"EQUITY" / "ETF" など）。国内 ETF は株式と支払時期が違うため、
+    # 支払月の推定に使う。None は未取得（列を足す前のデータ。次の株価取得で埋まる）。
+    instrument_type: str | None = None
 
     @classmethod
     def from_dict(cls, row: dict[str, Any]) -> "MarketData":
@@ -273,6 +284,7 @@ class MarketData:
             div_ex_month_ratios=parse_month_ratios(row.get("div_ex_month_ratios")),
             recent_splits=parse_splits(row.get("recent_splits")),
             price_fetched_at=safe_str(row.get("price_fetched_at")),
+            instrument_type=safe_str(row.get("instrument_type")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -290,6 +302,7 @@ class MarketData:
             "div_ex_month_ratios": format_month_ratios(self.div_ex_month_ratios),
             "recent_splits": format_splits(self.recent_splits),
             "price_fetched_at": self.price_fetched_at or "",
+            "instrument_type": self.instrument_type or "",
         }
 
 

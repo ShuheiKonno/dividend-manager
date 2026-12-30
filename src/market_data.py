@@ -297,6 +297,17 @@ def _yfinance_symbol(holding: Holding) -> str:
     return symbol
 
 
+def _instrument_type(ticker) -> str | None:
+    """種別（"EQUITY" / "ETF" など）。history() の応答に含まれるので通信は増えない。
+
+    支払月の推定にしか使わないので、取れなくても取得エラーにはしない。
+    """
+    try:
+        return str(ticker.history_metadata.get("instrumentType") or "") or None
+    except Exception:  # noqa: BLE001 — 補助情報の欠落で株価取得を失敗にしない
+        return None
+
+
 def _fetch_one(
     holding: Holding, fetched_at: str | None, source: str
 ) -> tuple[MarketData, list[str], tuple[str, str] | None, set[str]]:
@@ -310,6 +321,7 @@ def _fetch_one(
     price, price_date = None, None
     div_ps, div_date, div_ratios = None, None, None
     recent_splits: list[tuple[str, float]] = []
+    instrument_type: str | None = None
 
     if holding.asset_type == "fund" and _is_isin(holding.symbol):
         # 投資信託 ISIN → ToushinReader で基準価額を取得
@@ -334,6 +346,7 @@ def _fetch_one(
             errors.append(f"株価取得失敗: {holding.symbol} ({exc})")
 
         if history is not None:
+            instrument_type = _instrument_type(ticker)
             try:
                 # 最終行の Close が NaN（最新バー未確定）の銘柄があるため、
                 # 最後の非 NaN 終値を採用する。
@@ -399,6 +412,7 @@ def _fetch_one(
         div_ex_month_ratios=div_ratios,
         recent_splits=recent_splits,
         price_fetched_at=fetched_at if "price" in succeeded else None,
+        instrument_type=instrument_type,
     )
     return md, errors, name_update, succeeded
 
@@ -487,6 +501,8 @@ def fetch_market_data(
                         if item not in succeeded
                         for field in fields
                     })
+                    if md.instrument_type is None:
+                        md.instrument_type = cached.instrument_type
                 if errs:
                     # 全項目の取得完了日時とは分離し、次回は部分失敗を再取得する。
                     md.fetched_at = None

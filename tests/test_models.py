@@ -18,11 +18,14 @@ def test_market_price_freshness_roundtrip_and_old_csv_compatibility():
     market = MarketData.from_dict(old_row)
     # 旧 CSV の全項目取得日時を、株価の取得成功日時として推測しない。
     assert market.price_fetched_at is None
+    assert market.instrument_type is None
+    market.instrument_type = "ETF"
     market.price_fetched_at = "2026-10-17T09:00:00+09:00"
     market.fetched_at = None  # 配当だけ失敗しても株価の取得成功は保存される。
     save_market_data([market])
     restored = load_market_data()[0]
     assert restored.price_fetched_at == market.price_fetched_at
+    assert restored.instrument_type == "ETF"
     assert restored.fetched_at is None
     assert restored.to_dict() == market.to_dict()
 
@@ -46,6 +49,7 @@ def _full_holding(**overrides) -> Holding:
         active=True,
         dividend_months=[6, 12],
         benefit_months=[3],
+        dividend_record_months=[3, 9],
     )
     base.update(overrides)
     return Holding(**base)
@@ -150,10 +154,12 @@ def test_legacy_rows_without_month_columns():
     row = _full_holding().to_dict()
     del row["dividend_months"]
     del row["benefit_months"]
+    del row["dividend_record_months"]
     del row["benefit_detail"]
     restored = Holding.from_dict(row)
     assert restored.dividend_months == []
     assert restored.benefit_months == []
+    assert restored.dividend_record_months == []
     assert restored.benefit_detail == ""  # None ではなく空文字（表示層の None 判定を増やさない）
 
     market_row = MarketData(

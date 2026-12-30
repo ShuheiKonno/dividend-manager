@@ -146,6 +146,7 @@ def test_export_holdings_csv_roundtrips(monkeypatch, tmp_path):
         _holding(
             "7203",
             dividend_months=[6, 12],
+            dividend_record_months=[3, 9],
             benefit_months=[3],
             benefit_detail="クオカード1,000円分",
         ),
@@ -296,6 +297,7 @@ def test_read_holdings_csv_accepts_legacy_csv_without_optional_columns(
     assert loaded[0].shares == 100.0
     assert loaded[0].avg_cost == 1500.0
     assert loaded[0].benefit_detail == ""
+    assert loaded[0].dividend_record_months == []
     assert loaded[1].symbol == "0331418A"
     assert loaded[1].shares == 206.7284
     assert loaded[1].asset_type == "fund"
@@ -346,6 +348,14 @@ def test_settings_last_tab_rejects_bool_and_out_of_range(monkeypatch, tmp_path):
     assert io_csv.load_settings()["last_tab"] == 2
     io_csv.save_settings(last_tab=4)     # 月別配当タブは受理する
     assert io_csv.load_settings()["last_tab"] == 4
+
+
+def test_settings_monthly_basis_roundtrip(monkeypatch, tmp_path):
+    """月別配当の表示基準が往復し、未知の値は拒否されること。"""
+    _configure_tmp_dirs(monkeypatch, tmp_path)
+    io_csv.save_settings(monthly_basis="record")
+    io_csv.save_settings(monthly_basis="ex")
+    assert io_csv.load_settings()["monthly_basis"] == "record"
 
 
 def test_settings_drops_retired_keys(monkeypatch, tmp_path):

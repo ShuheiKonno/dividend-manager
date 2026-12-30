@@ -315,3 +315,25 @@ def test_fetch_one_survives_splits_failure(monkeypatch):
     assert row.last_price == 3737.0
     assert row.annual_div_ps_gross == pytest.approx(161.0)
     assert row.recent_splits == []
+
+
+def test_fetch_one_stores_instrument_type(monkeypatch):
+    """種別は history() の応答から取り、無くても取得エラーにしない。"""
+    ticker = _FakeTicker(_series([]), _series([]))
+    row, errors, _, _ = _fetch_with(monkeypatch, ticker)
+    assert row.instrument_type is None and errors == []
+    ticker.history_metadata = {"instrumentType": "ETF"}
+    row, errors, _, _ = _fetch_with(monkeypatch, ticker)
+    assert row.instrument_type == "ETF" and errors == []
+
+
+def test_instrument_type_is_kept_when_missing(monkeypatch):
+    """種別が取れなかった回に前回の値を消さない（支払月が +3ヶ月へ戻るため）。"""
+    ticker = _FakeTicker(_series([]), _series([]))
+    ticker.history_metadata = {"instrumentType": "ETF"}
+    holding = _holding("1489", name="ETF")
+    monkeypatch.setattr(md, "_yf", lambda: _FakeYf(ticker))
+    first = md.fetch_market_data([holding], {}, force=True).rows[0]
+    ticker.history_metadata = {}
+    second = md.fetch_market_data([holding], {"1489": first}, force=True).rows[0]
+    assert second.instrument_type == "ETF"

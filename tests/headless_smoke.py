@@ -1187,6 +1187,7 @@ def _check_monthly_tab(w) -> None:
         assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
 
         w._on_monthly_month(original_month)
+        _check_monthly_basis(w)
         _check_monthly_benefit_toggle(w)
     finally:
         w._on_monthly_month(original_month)
@@ -1264,6 +1265,35 @@ def _check_net_trend_note(w) -> None:
     finally:
         w._set_withdrawal_mode(original)  # 設定を元へ戻す
         w._set_dividend_mode(original_dividend)
+
+
+def _check_monthly_basis(w) -> None:
+    """表示基準の切替が、棒・見出し・注記・設定へ反映されること。"""
+    original = w.monthly_basis
+    combo = w._monthly_basis_combo
+    try:
+        for key, label in (("record", "配当確定月"), ("payment", "配当支払月")):
+            combo.setCurrentIndex(combo.findData(key))
+            combo.activated.emit(combo.currentIndex())
+            assert w.monthly_basis == key
+            assert label in w._monthly_head.text(), w._monthly_head.text()
+            assert w._monthly_note.text().startswith(f"※{label}"), w._monthly_note.text()
+            assert "推定" in w._monthly_note.text()
+            assert gui.io_csv.load_settings()["monthly_basis"] == key
+            drawn = [
+                sum(b[gui.monthly_class_key(c)] for c in gui.ASSET_CLASSES)
+                for b in w._monthly_bar._buckets
+            ]
+            assert drawn == [
+                sum(b.dividend_by_class.values()) for b in w._monthly.buckets
+            ], "棒が集計と食い違う"
+            bucket = w._monthly.buckets[w.monthly_month - 1]
+            assert w._monthly_model.rowCount() == len(bucket.items), (
+                "一覧が集計と食い違う"
+            )
+    finally:
+        w._on_monthly_basis(original)
+        combo.setCurrentIndex(combo.findData(original))
 
 
 def _check_monthly_benefit_toggle(w) -> None:
@@ -1345,8 +1375,17 @@ def _check_month_checkboxes() -> None:
 
     # 自動判定できないときはトグルを出さない（ON なのに全部空、を作らない）
     no_auto = MonthCheckboxGroup([], auto_months=[])
-    assert no_auto._auto is None
+    assert no_auto._auto.isHidden() and no_auto.is_auto() is False
     assert no_auto.months() == []
+
+    # 開いている間に自動判定値が変わる: 空欄は自動へ、手動の月は据え置き
+    no_auto.set_auto_months([5])
+    assert not no_auto._auto.isHidden() and no_auto.is_auto() and no_auto.months() == []
+    no_auto.set_auto_months([])
+    assert no_auto._auto.isHidden() and no_auto.months() == []
+    assert not any(b.isChecked() for b in no_auto._boxes), "消えた自動判定値が残っている"
+    manual.set_auto_months([1])
+    assert manual.months() == [3], "自動判定値の変化で手動の月が変わった"
 
     # 編集ダイアログへの組み込み: 権利落ち 3月/9月 → 支払 6月/12月 をプレビュー
     dlg = EditHoldingDialog(
@@ -1358,6 +1397,30 @@ def _check_month_checkboxes() -> None:
     dlg._on_save()
     assert dlg.result_holding is not None
     assert dlg.result_holding.dividend_months == [], "自動モードで月が凍結された"
+
+    assert dlg.result_holding.dividend_record_months == []
+    assert dlg._div_record_months._auto_months == [3, 9]
+
+    # 確定月を手で変えると、自動の支払月の表示が追随する（保存は確定月だけ）
+    linked = EditHoldingDialog(
+        _holding(), market=_market(div_ex_month_ratios={3: 0.5, 9: 0.5})
+    )
+    linked._div_record_months.set_months([1])
+    assert linked._div_months._auto_months == [4] and linked._div_months.is_auto()
+    linked._on_save()
+    assert linked.result_holding.dividend_record_months == [1]
+    assert linked.result_holding.dividend_months == []
+
+    # 実績が無くても、片方を手で選べばもう片方が推定され、外せば空へ戻る
+    bare = EditHoldingDialog(_holding(), market=None)
+    bare._div_months._boxes[1].setChecked(True)
+    assert bare._div_record_months._auto_months == [11]
+    assert bare._div_record_months.is_auto()
+    bare._div_months._boxes[1].setChecked(False)
+    assert bare._div_record_months._auto_months == []
+    bare._on_save()
+    assert bare.result_holding.dividend_record_months == []
+    assert bare.result_holding.dividend_months == []
 
     # 自動を外して手動指定すると保存される
     dlg2 = EditHoldingDialog(
@@ -1549,7 +1612,7 @@ def _check_dialog_height() -> None:
 
     Qt は最初に開くとき高さを画面の 2/3 までに抑え、折り返しラベルを含むレイアウトでは
     minimumSizeHint も低く出る。不足分が支払月のチェックボックス群へ押し付けられ、
-    3 行が重なって読めなくなっていた（入力エラーのラベルが出るとさらに不足する）。
+    行が重なって読めなくなっていた（入力エラーのラベルが出るとさらに不足する）。
     実データの銘柄を探さず _holding / _market で作る（空データでも通すため）。
     """
     from PySide6.QtWidgets import QLineEdit
@@ -1589,6 +1652,16 @@ def _check_dialog_height() -> None:
         assert not dlg._error_label.isHidden(), f"{label}: エラーラベルが出ない"
         _assert_fits(dlg, label, "エラー表示後")
         dlg.close()
+
+    # 実績の無い銘柄で片方の月を選ぶと、開いたままもう片方のトグルが現れて伸びる。
+    dlg = EditHoldingDialog(_holding(), market=None)
+    dlg.show()
+    app.processEvents()
+    dlg._div_months._boxes[5].setChecked(True)
+    app.processEvents()
+    assert dlg._div_record_months._auto.isVisible(), "推定できるのにトグルが出ない"
+    _assert_fits(dlg, "編集・実績なし", "トグル出現後")
+    dlg.close()
 
 
 def _run_dialog_checks() -> None:

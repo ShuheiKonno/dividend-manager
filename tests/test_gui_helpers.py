@@ -1004,6 +1004,7 @@ def _monthly_stub(monthly):
     class MonthlyStub:
         income_benefit = "with"
         monthly_month = 6
+        monthly_basis = "payment"
         _monthly_label = "年間配当"
         _monthly_sorted_once = False
         _monthly_columns_sized = False

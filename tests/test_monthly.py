@@ -6,10 +6,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.calc import (
+    compute_rows,
     monthly_breakdown,
     resolve_benefit_months,
     resolve_payment_month_ratios,
+    resolve_record_month_ratios,
     shift_ex_month_to_payment,
 )
 from src.models import Holding, MarketData
@@ -320,6 +324,120 @@ def test_estimated_flag_follows_manual_setting():
     manual = monthly_breakdown([_row(dividend_months_manual=True)])
     assert auto.buckets[5].items[0].estimated is True
     assert manual.buckets[5].items[0].estimated is False
+
+
+# ---- 配当確定月 / 配当支払月 ----
+
+_EX = {3: 0.6, 9: 0.4}
+
+
+@pytest.mark.parametrize(
+    "record, payment, ex, expected_record, expected_payment",
+    [
+        ([], [], _EX, {3: 0.6, 9: 0.4}, {6: 0.6, 12: 0.4}),
+        ([], [], None, None, None),
+        ([2], [], _EX, {2: 1.0}, {5: 1.0}),
+        ([2], [], None, {2: 1.0}, {5: 1.0}),
+        ([], [7], _EX, {3: 0.6, 9: 0.4}, {7: 1.0}),
+        ([], [6, 12], None, {3: 0.5, 9: 0.5}, {6: 0.5, 12: 0.5}),
+        ([1], [8], _EX, {1: 1.0}, {8: 1.0}),
+        ([1], [8], None, {1: 1.0}, {8: 1.0}),
+        # 年またぎ（2月支払 → 前年11月確定、11月確定 → 翌年2月支払）
+        ([], [2], None, {11: 1.0}, {2: 1.0}),
+        ([11], [], None, {11: 1.0}, {2: 1.0}),
+    ],
+)
+def test_record_and_payment_months(
+    record, payment, ex, expected_record, expected_payment
+):
+    holding = _holding(dividend_record_months=record, dividend_months=payment)
+    market = _market(div_ex_month_ratios=ex)
+    assert resolve_record_month_ratios(holding, market) == expected_record
+    assert resolve_payment_month_ratios(holding, market) == expected_payment
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"asset_type": "fund"}, {"currency": "USD"}]
+)
+def test_derived_months_stay_in_same_month_for_fund_and_usd(overrides):
+    """投信（取崩に権利確定は無い）と USD 建ては、もう一方の月へずらさない。"""
+    paid = _holding(dividend_months=[2], **overrides)
+    recorded = _holding(dividend_record_months=[2], **overrides)
+    assert resolve_record_month_ratios(paid, None) == {2: 1.0}
+    assert resolve_payment_month_ratios(recorded, None) == {2: 1.0}
+
+
+def test_breakdown_basis_moves_dividend_but_keeps_totals_and_benefit():
+    """基準を変えても合計は同じで、配当の月だけが動くこと（優待は受取月のまま）。"""
+    holdings = [
+        _holding(annual_benefit_jpy=3000.0, benefit_months=[7]),
+        _holding(symbol="8001", dividend_months=[2]),  # 実績なし・支払月のみ手動
+        _holding(symbol="9999", annual_div_ps_gross_override=10.0),  # 月不明
+    ]
+    market = {
+        "7203": _market(div_ex_month_ratios=_EX),
+        "8001": _market(symbol="8001"),
+    }
+    rows, summary = compute_rows(holdings, market, None, "gross")
+    payment = monthly_breakdown(rows)
+    record = monthly_breakdown(rows, "record")
+
+    def months(result):
+        return [b.month for b in result.buckets if b.dividend_jpy]
+
+    assert months(payment) == [2, 6, 12]
+    assert months(record) == [3, 9, 11]
+    for result in (payment, record):
+        assert result.buckets[6].benefit_jpy == 3000.0
+        assert result.unknown_symbols == ["9999"]
+        assert sum(b.dividend_jpy for b in result.buckets) == pytest.approx(
+            result.known_dividend_jpy
+        )
+        assert (
+            result.known_dividend_jpy + result.unknown_dividend_jpy
+            == pytest.approx(summary.total_dividend_jpy)
+        )
+
+
+def test_estimated_flag_follows_selected_basis():
+    rows, _ = compute_rows([_holding(dividend_record_months=[3])], {
+        "7203": _market()}, None, "gross")
+    assert monthly_breakdown(rows, "record").buckets[2].items[0].estimated is False
+    assert monthly_breakdown(rows, "payment").buckets[5].items[0].estimated is True
+
+
+def test_unknown_basis_is_rejected():
+    with pytest.raises(ValueError):
+        monthly_breakdown([], "ex")
+
+
+# ---- 国内 ETF の支払ラグ ----
+
+
+@pytest.mark.parametrize(
+    "overrides, instrument, expected",
+    [
+        ({}, "ETF", {2: 0.1, 5: 0.4, 8: 0.1, 11: 0.4}),
+        ({}, "EQUITY", {1: 0.4, 4: 0.1, 7: 0.4, 10: 0.1}),
+        ({}, None, {1: 0.4, 4: 0.1, 7: 0.4, 10: 0.1}),  # 種別が未取得
+        ({"currency": "USD"}, "ETF", {1: 0.1, 4: 0.4, 7: 0.1, 10: 0.4}),
+    ],
+)
+def test_jp_etf_pays_in_the_next_month(overrides, instrument, expected):
+    """国内 ETF だけ翌月払い。月だけでなく、回ごとの金額差も正しい月へ載ること。"""
+    market = _market(
+        div_ex_month_ratios={1: 0.1, 4: 0.4, 7: 0.1, 10: 0.4},
+        instrument_type=instrument,
+    )
+    assert resolve_payment_month_ratios(_holding(**overrides), market) == expected
+
+
+def test_jp_etf_manual_months_use_the_same_lag():
+    market = _market(instrument_type="ETF")
+    paid = _holding(dividend_months=[1])
+    recorded = _holding(dividend_record_months=[12])
+    assert resolve_record_month_ratios(paid, market) == {12: 1.0}
+    assert resolve_payment_month_ratios(recorded, market) == {1: 1.0}
 
 
 # ---- 月文字列パーサ ----
